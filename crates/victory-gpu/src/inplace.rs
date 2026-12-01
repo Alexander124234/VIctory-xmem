@@ -60,6 +60,8 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Keeps imported host memory mapped while a shadow or submitted list uses it.
+    pub(crate) keepalive: Option<std::sync::Arc<SectionHeap>>,
 }
 
 /// NVIDIA's tested D3D12 system-memory heap path. A section is split into
@@ -73,18 +75,38 @@ struct SectionPiece {
     gpu: u64,
 }
 
-struct SectionHeap {
-    heap: ID3D12Heap,
+pub(crate) struct SectionHeap {
+    // Drop the placed buffers and heap before unmapping the address imported
+    // through VK_EXT_external_memory_host.
     pieces: Vec<SectionPiece>,
+    heap: ID3D12Heap,
+    mapped_view: Option<HostMemoryView>,
 }
 
-// SAFETY: D3D12 heaps and resources are free-threaded COM objects.
+struct HostMemoryView(usize);
+
+impl Drop for HostMemoryView {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile,
+        };
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.0 as *mut c_void,
+            });
+        }
+    }
+}
+
+// SAFETY: D3D12 heaps/resources are free-threaded; the optional view is held
+// mapped until every shadow and submitted list releases this section heap.
 unsafe impl Send for SectionHeap {}
 unsafe impl Sync for SectionHeap {}
 
-fn section_heaps() -> &'static std::sync::Mutex<BTreeMap<usize, SectionHeap>> {
-    static HEAPS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<usize, SectionHeap>>> =
-        std::sync::OnceLock::new();
+fn section_heaps() -> &'static std::sync::Mutex<BTreeMap<usize, std::sync::Arc<SectionHeap>>> {
+    static HEAPS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<usize, std::sync::Arc<SectionHeap>>>,
+    > = std::sync::OnceLock::new();
     HEAPS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
@@ -97,6 +119,8 @@ pub fn title_memory_section_file_mapping(
     mapping: *mut c_void,
     bytes: usize,
 ) -> bool {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_ALL_ACCESS, MapViewOfFile};
+
     title_memory_section(section);
     if mapping.is_null() || bytes == 0 || !bytes.is_multiple_of(K64) {
         tracing::warn!(section, bytes, "NVIDIA shared-memory section has an invalid mapping or size");
@@ -106,20 +130,51 @@ pub fn title_memory_section_file_mapping(
         tracing::warn!(section, "NVIDIA shared-memory section opened before the D3D12 host");
         return false;
     };
-    let device = match host.device.cast::<ID3D12Device3>() {
-        Ok(device) => device,
-        Err(error) => {
-            tracing::warn!(section, %error, "D3D12 device does not expose ID3D12Device3");
-            return false;
-        }
-    };
-    let heap: ID3D12Heap = match unsafe {
+
+    // Native D3D12 implements the file-mapping entry point. vkd3d-proton's
+    // Linux build returns E_NOTIMPL for that method, but implements
+    // ID3D12Device13::OpenExistingHeapFromAddress1 through
+    // VK_EXT_external_memory_host. Give that path its own view and retain it
+    // with the SectionHeap, since Vulkan keeps using the host pointer.
+    let (heap, mapped_view) = match host.device.cast::<ID3D12Device3>().and_then(|device| unsafe {
         device.OpenExistingHeapFromFileMapping::<ID3D12Heap>(HANDLE(mapping))
-    } {
-        Ok(heap) => heap,
-        Err(error) => {
-            tracing::warn!(section, bytes, %error, "D3D12 could not import the pagefile section");
-            return false;
+    }) {
+        Ok(heap) => (heap, None),
+        Err(file_mapping_error) => {
+            let view = unsafe {
+                MapViewOfFile(
+                    mapping as _,
+                    FILE_MAP_ALL_ACCESS,
+                    0,
+                    0,
+                    bytes,
+                )
+            };
+            if view.Value.is_null() {
+                tracing::warn!(
+                    section,
+                    bytes,
+                    %file_mapping_error,
+                    error = %std::io::Error::last_os_error(),
+                    "D3D12 file-mapping import failed and the shared section could not be mapped for external-memory import"
+                );
+                return false;
+            }
+            match open(&host.device, view.Value as usize, bytes) {
+                Ok(heap) => (heap, Some(HostMemoryView(view.Value as usize))),
+                Err(address_error) => {
+                    use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+                    unsafe { UnmapViewOfFile(view) };
+                    tracing::warn!(
+                        section,
+                        bytes,
+                        %file_mapping_error,
+                        %address_error,
+                        "D3D12 could not import the section through either file mapping or VK_EXT_external_memory_host"
+                    );
+                    return false;
+                }
+            }
         }
     };
 
@@ -153,7 +208,14 @@ pub fn title_memory_section_file_mapping(
     section_heaps()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(section, SectionHeap { heap, pieces });
+        .insert(
+            section,
+            std::sync::Arc::new(SectionHeap {
+                pieces,
+                heap,
+                mapped_view,
+            }),
+        );
     tracing::info!(
         section,
         mb = bytes >> 20,
@@ -162,7 +224,6 @@ pub fn title_memory_section_file_mapping(
     );
     true
 }
-
 /// Returns one D3D12 placed view when the full virtual range is backed by
 /// consecutive 64 KiB slices of one imported physical section.
 pub(crate) fn place_for_section(
@@ -241,6 +302,7 @@ pub(crate) fn place_for_section(
         heap: imported.heap.clone(),
         gpu: piece.gpu + bias,
         bias,
+        keepalive: Some(imported.clone()),
     })
 }
 
