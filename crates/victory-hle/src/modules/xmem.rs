@@ -563,20 +563,44 @@ impl HostBacking {
         let Some(offset) = index.checked_mul(PAGE) else {
             return false;
         };
-        let split = unsafe {
-            VirtualFree(
-                at as *mut c_void,
-                PAGE,
-                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        // UnmapViewOfFile2 with MEM_PRESERVE_PLACEHOLDER returns a
+        // placeholder that is already exactly 64 KiB. Split only when the
+        // title originally reserved a larger range.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
             )
-        } != 0;
-        if !split {
+        };
+        if queried != size_of::<MEMORY_BASIC_INFORMATION>() || info.RegionSize < PAGE {
             tracing::warn!(
                 at = format_args!("{at:#x}"),
+                queried,
+                region_size = info.RegionSize,
                 error = %std::io::Error::last_os_error(),
-                "NVIDIA copy backend: could not split a title placeholder into a 64 KiB page"
+                "NVIDIA copy backend: could not inspect the title placeholder"
             );
             return false;
+        }
+        if info.RegionSize > PAGE {
+            let split = unsafe {
+                VirtualFree(
+                    at as *mut c_void,
+                    PAGE,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            } != 0;
+            if !split {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    error = %std::io::Error::last_os_error(),
+                    "NVIDIA copy backend: could not split a title placeholder into a 64 KiB page"
+                );
+                return false;
+            }
         }
         let view = unsafe {
             MapViewOfFile3(
