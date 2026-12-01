@@ -1,12 +1,10 @@
 name: Windows build
 
 on:
-  push:
-    branches:
-      - nvidia-host-memory
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 jobs:
   windows-x64:
