@@ -41,11 +41,14 @@ printf 'GPU_BACKEND=nvidia\nGAME=/path/to/your/dump\n' > run.conf
 The NVIDIA path selects the installed proprietary NVIDIA Vulkan ICD and
 does not build the patched AMD-only Mesa/RADV driver. XMem pages are backed
 by explicitly committed pagefile sections and mapped into the title's
-virtual address space with Windows placeholder mappings. When the D3D12
-driver supports `ID3D12Device3::OpenExistingHeapFromFileMapping`, VIctory
-imports each section as a system-memory heap and exposes placed UAV buffers
-to the GPU. This lets GPU writes reach the same shared pages without a
-separate readback.
+virtual address space with Windows placeholder mappings. VIctory first tries
+`ID3D12Device3::OpenExistingHeapFromFileMapping`; when that entry point is
+unavailable (as in the pinned Linux vkd3d-proton build), it tries
+`ID3D12Device13::OpenExistingHeapFromAddress1` through
+`VK_EXT_external_memory_host`. Successful imports expose placed UAV buffers
+to the GPU, so GPU writes reach the same shared pages without a separate
+readback. The address-import view is kept mapped until every GPU resource
+using that section is released.
 
 This is **not VRAM**: accesses use system memory, and scattered GPU accesses
 can be dramatically slower than local video memory. Sections are split below
@@ -59,6 +62,9 @@ unsupported until a GPU page-table or copy-back path is implemented.
 NVIDIA support is experimental. Published synthetic tests confirmed alias
 correctness on native Windows with RTX 5080 and RTX 4070 Ti, but did not test
 Wine/Proton, game workloads, resource teardown during GPU work, or this fork.
+The Linux/Wine import also depends on the NVIDIA Vulkan ICD exposing
+`VK_EXT_external_memory_host` and vkd3d-proton successfully importing the
+mapped section.
 
 ### Native Windows (NVIDIA)
 
