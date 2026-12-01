@@ -1860,9 +1860,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let shadow = if crate::um::copy_backend_enabled() {
-        // NVIDIA has no RADV title-address alias extension. Keep a normal
-        // two-sided D3D12 copy instead of treating every non-buffer address
-        // as an unmapped hole.
+        // Ranges not covered by an imported NVIDIA section heap cannot be
+        // placed directly. Keep a two-sided D3D12 fallback instead of
+        // treating every non-buffer address as an unmapped hole.
         two_sided(start, len, true)?
     } else {
         Arc::new(Shadow::hole(start, len, true)?)
