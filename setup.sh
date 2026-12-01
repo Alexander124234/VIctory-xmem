@@ -235,7 +235,21 @@ step_nvidia() {
   fi
   echo "using system NVIDIA Vulkan ICD: $VK_DRIVER_FILES"
   if command -v vulkaninfo >/dev/null 2>&1; then
-    VK_DRIVER_FILES="$VK_DRIVER_FILES" vulkaninfo --summary
+    local report=$state/nvidia-vulkaninfo.txt
+    mkdir -p "$state"
+    if VK_DRIVER_FILES="$VK_DRIVER_FILES" vulkaninfo >"$report" 2>&1; then
+      if grep -q 'VK_EXT_external_memory_host' "$report"; then
+        echo "NVIDIA Vulkan device advertises VK_EXT_external_memory_host."
+      else
+        echo "WARNING: VK_EXT_external_memory_host was not found. Linux/Wine direct XMem heap imports will not work; the fallback is not fully write-correct."
+      fi
+      grep -E 'GPU[0-9]+:|deviceName|driverName|VK_EXT_external_memory_host' "$report" | head -n 30 || true
+    else
+      echo "WARNING: vulkaninfo failed; inspect $report before trying the Linux/Wine NVIDIA path."
+      tail -n 30 "$report"
+    fi
+  else
+    echo "NOTE: vulkaninfo is not installed; install vulkan-tools to check VK_EXT_external_memory_host before running NVIDIA under Wine."
   fi
 }
 
