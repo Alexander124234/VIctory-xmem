@@ -522,9 +522,10 @@ const UNIFIED_BLOCK: usize = usize::MAX;
 static NEXT_COPY_SECTION: AtomicUsize = AtomicUsize::new(1);
 
 /// A pagefile-backed section used when the Vulkan driver cannot expose the
-/// title's pages directly. The main view is the CPU's canonical storage;
+/// title's pages through RADV. The main view is the CPU's canonical storage;
 /// additional views replace the title's reserved placeholders and alias the
-/// same offsets. The renderer uploads from these ordinary host pages.
+/// same offsets. vkd3d-proton may import the same section as a D3D12 system-
+/// memory heap so GPU reads and writes reach these pages directly.
 struct HostBacking {
     mapping: HANDLE,
     window: usize,
