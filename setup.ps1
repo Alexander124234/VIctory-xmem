@@ -2,7 +2,7 @@
 param(
     [ValidateSet("release", "diag")]
     [string]$Profile = "release",
-    [switch]$RunTests,
+    [switch]$CompileTests,
     [switch]$SkipDxc
 )
 
@@ -140,7 +140,7 @@ try {
     & cargo.exe @BuildArgs
     if ($LASTEXITCODE -ne 0) { throw "The Windows build failed." }
 
-    if ($RunTests) {
+    if ($CompileTests) {
         Write-Host "Compiling workspace tests for native Windows (not executing them)..."
         & cargo.exe "+$Toolchain" test --locked --target $Target --workspace --no-run
         if ($LASTEXITCODE -ne 0) { throw "Windows test compilation failed." }
