@@ -26,8 +26,8 @@ fi
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 if [ "$GPU_BACKEND" = nvidia ]; then
   export VICTORY_GPU_BACKEND=nvidia-copy
-  # The NVIDIA path has no RADV in-place aliases or card-local node-test
-  # extension. Keep the software BVH builder and ordinary copy-backed heaps.
+  # NVIDIA does not use RADV's private aliasing or card-local node-test
+  # extension. XMem section heaps are imported through D3D12 when supported.
   export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=0 VICTORY_BVH_HARDWARE=0
 else
   export VICTORY_GPU_BACKEND=amd
