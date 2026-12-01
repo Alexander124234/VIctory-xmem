@@ -50,9 +50,11 @@ separate readback.
 This is **not VRAM**: accesses use system memory, and scattered GPU accesses
 can be dramatically slower than local video memory. Sections are split below
 4 GiB (the measured D3D12 file-mapping heap limit is 4095 MiB), and each is
-represented by 1 GiB placed buffers. If the D3D12 import is unavailable,
-the current experimental fallback uses copy-backed resources and does not
-provide the same in-place write guarantees.
+represented by 1 GiB placed buffers. Ranges the importer cannot represent
+fall back to the existing two-sided buffers. Those buffers are not a correct
+substitute for writable XMem: shader writes are not copied back into the
+pagefile sections. Treat import failures and non-contiguous page ranges as
+unsupported until a GPU page-table or copy-back path is implemented.
 
 NVIDIA support is experimental. Published synthetic tests confirmed alias
 correctness on native Windows with RTX 5080 and RTX 4070 Ti, but did not test
