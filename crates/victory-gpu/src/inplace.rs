@@ -178,6 +178,11 @@ pub fn title_memory_section_file_mapping(
         }
     };
 
+    let import_path = if mapped_view.is_some() {
+        "VK_EXT_external_memory_host"
+    } else {
+        "OpenExistingHeapFromFileMapping"
+    };
     let mut pieces = Vec::with_capacity(bytes.div_ceil(SECTION_BUFFER_BYTES));
     let mut offset = 0usize;
     while offset < bytes {
@@ -220,6 +225,7 @@ pub fn title_memory_section_file_mapping(
         section,
         mb = bytes >> 20,
         buffers = bytes.div_ceil(SECTION_BUFFER_BYTES),
+        import_path,
         "NVIDIA pagefile section imported as D3D12 system memory"
     );
     true
