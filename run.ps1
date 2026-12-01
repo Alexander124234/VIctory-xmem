@@ -42,6 +42,7 @@ if (-not (Test-Path $Binary)) {
 # Native Windows uses D3D12 directly. No Vulkan ICD override or Wine prefix is
 # needed; the NVIDIA XMem path imports committed pagefile sections as D3D12 heaps.
 $env:VICTORY_GPU_BACKEND = "nvidia-copy"
+$env:VICTORY_D3D12_DRED = "light"
 $env:VICTORY_BVH_BUILDER = "1"
 $env:VICTORY_BVH_IN_PLACE = "0"
 $env:VICTORY_BVH_HARDWARE = "0"
@@ -64,7 +65,12 @@ if ($GameDir) {
 } elseif ($env:VICTORY_GAME_DIR) {
     $GameDir = $env:VICTORY_GAME_DIR
 } else {
-    $ConfigOutput = (& $Binary config 2>&1 | Out-String)
+    Push-Location $Root
+    try {
+        $ConfigOutput = (& $Binary config 2>&1 | Out-String)
+    } finally {
+        Pop-Location
+    }
     $GameMatch = [regex]::Match($ConfigOutput, "(?m)^game_dir\s*:\s*(.+?)\s*$")
     if ($GameMatch.Success) {
         $ConfiguredPath = $GameMatch.Groups[1].Value -replace "\s+\(does not exist\)$", ""
