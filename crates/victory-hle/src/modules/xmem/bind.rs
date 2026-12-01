@@ -110,15 +110,20 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
             mapped.push((op.at, slice.clone()));
         }
         for (at, slice) in mapped {
-            physical.views.insert(at, slice.clone());
+            physical.views.insert(at, slice);
+        }
+        victory_gpu::title_memory_remapped(base, len);
+        for op in ops {
+            let Some(slice) = physical.views.get(&op.at) else {
+                continue;
+            };
             victory_gpu::title_memory_view(
-                at,
+                op.at,
                 PAGE,
                 slice.section.handle as usize,
                 (slice.index * PAGE) as u64,
             );
         }
-        victory_gpu::title_memory_remapped(base, len);
         return true;
     }
 
