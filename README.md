@@ -1,9 +1,9 @@
 # VIctory xmem
 
 [VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card,
-plus an experimental NVIDIA system-memory backend. AMD uses a patched RADV
-driver for direct GPU access; NVIDIA can import pagefile-backed XMem sections
-through D3D12 when the driver and Wine implementation support it.
+plus an experimental NVIDIA system-memory backend for Linux/Wine and native
+Windows. AMD uses a patched RADV driver; NVIDIA imports pagefile-backed XMem
+sections through D3D12 when the driver supports it.
 
 No game files in here. Bring your own dump.
 
@@ -59,6 +59,31 @@ unsupported until a GPU page-table or copy-back path is implemented.
 NVIDIA support is experimental. Published synthetic tests confirmed alias
 correctness on native Windows with RTX 5080 and RTX 4070 Ti, but did not test
 Wine/Proton, game workloads, resource teardown during GPU work, or this fork.
+
+### Native Windows (NVIDIA)
+
+The Windows scripts build and run the Windows executable directly against
+the Windows D3D12 runtime. They do not use WSL, Wine, Proton, VKD3D-Proton,
+or a Linux Vulkan ICD.
+
+Requirements: 64-bit Windows 10/11, an NVIDIA driver with D3D12 support,
+Rust (rustup), and Visual Studio 2022 Build Tools with the **Desktop
+development with C++** workload and a Windows 10/11 SDK.
+
+```powershell
+Copy-Item .\victory.example.toml .\victory.toml
+# Edit victory.toml and set [paths].game_dir to your game dump folder.
+.\setup.ps1 -RunTests
+.\run.ps1 -Mode shaders
+.\run.ps1 -Mode play
+```
+
+Use `.\run.ps1 -Mode play -GameDir 'D:\Games\YourTitle'` to provide the
+game folder directly, or add `-Console series-s` for the Series S profile.
+Use `-NoWarm` to skip preparing all pipelines before the game opens.
+The setup script builds `target\x86_64-pc-windows-msvc\release\victory.exe`
+and downloads the DXC runtime. The launcher sets
+`VICTORY_GPU_BACKEND=nvidia-copy` and the NVIDIA-compatible BVH settings.
 
 The first `play` prepares every pipeline from your dump before the game opens:
 several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
