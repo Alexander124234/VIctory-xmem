@@ -512,6 +512,9 @@ pub(crate) extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+const MAX_SECTION_BYTES: usize = (4096 << 20) - PAGE;
+const MAX_SECTION_PAGES: usize = MAX_SECTION_BYTES / PAGE;
+const SEC_COMMIT: u32 = 0x0800_0000;
 
 const UNIFIED_HANDLE: usize = 0x7556_0000_0000;
 
@@ -535,7 +538,7 @@ impl HostBacking {
             CreateFileMappingW(
                 (-1isize) as HANDLE,
                 std::ptr::null(),
-                PAGE_READWRITE,
+                PAGE_READWRITE | SEC_COMMIT,
                 (size >> 32) as u32,
                 size as u32,
                 std::ptr::null(),
@@ -805,18 +808,61 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let (id, window, um, host) =
+    let sections: Vec<Arc<Section>> =
         if let Some((id, window)) = victory_gpu::um::pool(size as u64, false, true) {
-            (id, window, Some(id), None)
+            let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
+            victory_gpu::title_memory_section(handle as usize);
+            victory_gpu::um::lazy::warm_pool(id);
+            vec![Arc::new(Section {
+                handle,
+                um: Some(id),
+                host: None,
+                pages: n,
+                home: Mutex::new(Home {
+                    window,
+                    settled: false,
+                }),
+            })]
         } else if victory_gpu::um::copy_backend_enabled() {
-            let Some(host) = HostBacking::new(size) else {
-                // SAFETY: checked non-null.
-                unsafe { count.write(0) };
-                return 0;
-            };
-            let window = host.window;
-            let id = NEXT_COPY_SECTION.fetch_add(1, Ordering::Relaxed) as u32;
-            (id, window, None, Some(host))
+            let mut sections = Vec::with_capacity(n.div_ceil(MAX_SECTION_PAGES));
+            let mut remaining = n;
+            while remaining != 0 {
+                let section_pages = remaining.min(MAX_SECTION_PAGES);
+                let section_bytes = section_pages * PAGE;
+                let Some(host) = HostBacking::new(section_bytes) else {
+                    drop(sections);
+                    // SAFETY: checked non-null.
+                    unsafe { count.write(0) };
+                    return 0;
+                };
+                let id = NEXT_COPY_SECTION.fetch_add(1, Ordering::Relaxed) as u32;
+                let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
+                // The D3D12 import is optional: a Wine/driver combination
+                // that lacks it can still use the slower copy-backed path.
+                if !victory_gpu::title_memory_section_file_mapping(
+                    handle as usize,
+                    host.mapping,
+                    section_bytes,
+                ) {
+                    tracing::warn!(
+                        mb = section_bytes >> 20,
+                        "NVIDIA D3D12 section import unavailable; this allocation will use copy-backed resources"
+                    );
+                }
+                let window = host.window;
+                sections.push(Arc::new(Section {
+                    handle,
+                    um: None,
+                    host: Some(host),
+                    pages: section_pages,
+                    home: Mutex::new(Home {
+                        window,
+                        settled: false,
+                    }),
+                }));
+                remaining -= section_pages;
+            }
+            sections
         } else {
             victory_gpu::um::refuse();
             tracing::warn!(
@@ -828,7 +874,7 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
             unsafe { count.write(0) };
             return 0;
         };
-    if um.is_some() {
+    if sections.first().is_some_and(|section| section.um.is_some()) {
         tracing::info!(
             mb = size >> 20,
             flags = format_args!("{flags:#x}"),
@@ -837,34 +883,27 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
     } else {
         tracing::info!(
             mb = size >> 20,
+            sections = sections.len(),
             flags = format_args!("{flags:#x}"),
-            "XMemAllocatePhysicalPages: NVIDIA pagefile-backed copy mode"
+            "XMemAllocatePhysicalPages: NVIDIA committed pagefile-backed sections"
         );
     }
-    let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
-    victory_gpu::title_memory_section(handle as usize);
-    if let Some(id) = um {
-        victory_gpu::um::lazy::warm_pool(id);
-    }
-    let section = Arc::new(Section {
-        handle,
-        um,
-        host,
-        pages: n,
-        home: Mutex::new(Home {
-            window,
-            settled: false,
-        }),
-    });
+
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    let mut page_offset = 0;
+    for section in sections {
+        for index in 0..section.pages {
+            let slice = Slice {
+                section: section.clone(),
+                index,
+            };
+            table
+                .pages
+                .insert(first + (page_offset + index) * FRAMES, slice);
+        }
+        page_offset += section.pages;
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
