@@ -296,7 +296,8 @@ pub(crate) fn place_for_section(
                     .checked_add((aligned_end - aligned_start) as u64)
                     .is_some_and(|end| end <= piece.offset + piece.size)
         })?;
-    let bias = section_offset - piece.offset;
+    let page_delta = (start - aligned_start) as u64;
+    let bias = section_offset.checked_add(page_delta)?.checked_sub(piece.offset)?;
     counted(window, len as u64);
     Some(Placed {
         buffer: piece.buffer.clone(),
