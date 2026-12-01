@@ -80,7 +80,7 @@ pub(crate) struct SectionHeap {
     // through VK_EXT_external_memory_host.
     pieces: Vec<SectionPiece>,
     heap: ID3D12Heap,
-    mapped_view: Option<HostMemoryView>,
+    _mapped_view: Option<HostMemoryView>,
 }
 
 struct HostMemoryView(usize);
@@ -213,7 +213,7 @@ pub fn title_memory_section_file_mapping(
             std::sync::Arc::new(SectionHeap {
                 pieces,
                 heap,
-                mapped_view,
+                _mapped_view: mapped_view,
             }),
         );
     tracing::info!(
@@ -268,6 +268,7 @@ pub(crate) fn place_for_section(
                 }
                 Some(previous)
                     if previous != current_section || Some(current_offset) != expected_offset =>
+                {
                     return None;
                 }
                 _ => {}
