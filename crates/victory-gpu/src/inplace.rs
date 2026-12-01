@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
@@ -59,6 +60,188 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+}
+
+/// NVIDIA's tested D3D12 system-memory heap path. A section is split into
+/// smaller placed buffers so shader-visible resource sizes stay manageable.
+const SECTION_BUFFER_BYTES: usize = 1 << 30;
+
+struct SectionPiece {
+    offset: u64,
+    size: u64,
+    buffer: ID3D12Resource,
+    gpu: u64,
+}
+
+struct SectionHeap {
+    heap: ID3D12Heap,
+    pieces: Vec<SectionPiece>,
+}
+
+// SAFETY: D3D12 heaps and resources are free-threaded COM objects.
+unsafe impl Send for SectionHeap {}
+unsafe impl Sync for SectionHeap {}
+
+fn section_heaps() -> &'static std::sync::Mutex<BTreeMap<usize, SectionHeap>> {
+    static HEAPS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<usize, SectionHeap>>> =
+        std::sync::OnceLock::new();
+    HEAPS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Imports a SEC_COMMIT pagefile section into D3D12 system memory. This is
+/// available on NVIDIA and does not depend on RADV's private alias extension.
+/// Returns false when Wine/the D3D12 driver cannot open the mapping; callers
+/// can then keep using the slower copy-backed path.
+pub fn title_memory_section_file_mapping(
+    section: usize,
+    mapping: *mut c_void,
+    bytes: usize,
+) -> bool {
+    title_memory_section(section);
+    if mapping.is_null() || bytes == 0 || !bytes.is_multiple_of(K64) {
+        tracing::warn!(section, bytes, "NVIDIA shared-memory section has an invalid mapping or size");
+        return false;
+    }
+    let Some(host) = crate::host::host() else {
+        tracing::warn!(section, "NVIDIA shared-memory section opened before the D3D12 host");
+        return false;
+    };
+    let device = match host.device.cast::<ID3D12Device3>() {
+        Ok(device) => device,
+        Err(error) => {
+            tracing::warn!(section, %error, "D3D12 device does not expose ID3D12Device3");
+            return false;
+        }
+    };
+    let heap: ID3D12Heap = match unsafe {
+        device.OpenExistingHeapFromFileMapping::<ID3D12Heap>(HANDLE(mapping))
+    } {
+        Ok(heap) => heap,
+        Err(error) => {
+            tracing::warn!(section, bytes, %error, "D3D12 could not import the pagefile section");
+            return false;
+        }
+    };
+
+    let mut pieces = Vec::with_capacity(bytes.div_ceil(SECTION_BUFFER_BYTES));
+    let mut offset = 0usize;
+    while offset < bytes {
+        let size = SECTION_BUFFER_BYTES.min(bytes - offset);
+        let buffer = match place(&host.device, &heap, offset as u64, size as u64) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                tracing::warn!(
+                    section,
+                    offset,
+                    size,
+                    %error,
+                    "D3D12 could not place a resource over the imported NVIDIA section"
+                );
+                return false;
+            }
+        };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        pieces.push(SectionPiece {
+            offset: offset as u64,
+            size: size as u64,
+            buffer,
+            gpu,
+        });
+        offset += size;
+    }
+
+    section_heaps()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(section, SectionHeap { heap, pieces });
+    tracing::info!(
+        section,
+        mb = bytes >> 20,
+        buffers = bytes.div_ceil(SECTION_BUFFER_BYTES),
+        "NVIDIA pagefile section imported as D3D12 system memory"
+    );
+    true
+}
+
+/// Returns one D3D12 placed view when the full virtual range is backed by
+/// consecutive 64 KiB slices of one imported physical section.
+pub(crate) fn place_for_section(
+    start: usize,
+    len: usize,
+    window: bool,
+) -> Option<Placed> {
+    let end = start.checked_add(len.max(1))?;
+    let aligned_start = start & !(K64 - 1);
+    let aligned_end = end.checked_add(K64 - 1)? & !(K64 - 1);
+
+    // First prove that every virtual page is backed by one contiguous run
+    // in the same imported section. Do not hold the views lock while looking
+    // up COM resources in the section-heap cache.
+    let (section, section_offset) = {
+        let v = views();
+        let mut cursor = aligned_start;
+        let mut found_section = None;
+        let mut first_offset = 0u64;
+        let mut expected_offset = 0u64;
+        let before = v
+            .runs
+            .range(..aligned_start)
+            .next_back()
+            .filter(|(_, run)| run.0 > aligned_start);
+        for (&base, &(to, current_section, offset)) in
+            before.into_iter().chain(v.runs.range(aligned_start..aligned_end))
+        {
+            let lo = aligned_start.max(base);
+            let hi = aligned_end.min(to);
+            if lo >= hi {
+                continue;
+            }
+            if lo != cursor {
+                return None;
+            }
+            let current_offset = offset.checked_add((lo - base) as u64)?;
+            match found_section {
+                None => {
+                    found_section = Some(current_section);
+                    first_offset = current_offset;
+                    expected_offset = current_offset;
+                }
+                Some(previous) if previous != current_section || current_offset != expected_offset => {
+                    return None;
+                }
+                _ => {}
+            }
+            expected_offset = current_offset.checked_add((hi - lo) as u64)?;
+            cursor = hi;
+            if cursor == aligned_end {
+                break;
+            }
+        }
+        if cursor != aligned_end {
+            return None;
+        }
+        (found_section?, first_offset)
+    };
+
+    let mut heaps = section_heaps().lock().unwrap_or_else(|e| e.into_inner());
+    let imported = heaps.get(&section)?;
+    let piece = imported
+        .pieces
+        .iter()
+        .find(|piece| {
+            section_offset >= piece.offset
+                && section_offset
+                    .checked_add((aligned_end - aligned_start) as u64)
+                    .is_some_and(|end| end <= piece.offset + piece.size)
+        })?;
+    let bias = section_offset - piece.offset;
+    counted(window, len as u64);
+    Some(Placed {
+        buffer: piece.buffer.clone(),
+        heap: imported.heap.clone(),
+        gpu: piece.gpu + bias,
+        bias,
+    })
 }
 
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
@@ -264,6 +447,10 @@ pub fn title_memory_section(section: usize) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more.
 pub fn title_memory_section_gone(section: usize) {
+    section_heaps()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&section);
     views_mut().generation.remove(&section);
 }
 
