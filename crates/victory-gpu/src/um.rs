@@ -515,7 +515,20 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     ))
 }
 
+/// The NVIDIA mode deliberately skips RADV's private aliasing backend.
+/// It keeps title memory in host pagefile-backed mappings and lets the
+/// renderer use its ordinary copy-backed resources.
+pub fn copy_backend_enabled() -> bool {
+    std::env::var("VICTORY_GPU_BACKEND").is_ok_and(|backend| backend == "nvidia-copy")
+}
+
 fn load() -> Option<Um> {
+    if copy_backend_enabled() {
+        tracing::info!(
+            "NVIDIA copy backend selected: using host-backed title pages and normal GPU copies; RADV aliasing is disabled"
+        );
+        return None;
+    }
     crate::port_heap::said();
     let library = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr().cast()) };
     if library.is_null() {
@@ -1090,8 +1103,14 @@ fn card_reaches(state: &State) {
 /// Title memory is the card's memory or the title does not run.
 pub fn require() {
     if get().is_none() {
+        if copy_backend_enabled() {
+            tracing::info!(
+                "NVIDIA copy backend active: title pages use pagefile-backed host memory; GPU access is copy-backed, not zero-copy"
+            );
+            return;
+        }
         tracing::error!(
-            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds"
+            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds, or VICTORY_GPU_BACKEND=nvidia-copy"
         );
         std::process::exit(1);
     }
