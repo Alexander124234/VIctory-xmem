@@ -37,7 +37,36 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
     if mode != Mode::Open {
         victory_gpu::title_memory_unmapping(base, len);
     }
+
     let Some(first) = &ops[0].slice else {
+        // NVIDIA's copy backend maps the same pagefile section into each
+        // title address. Return every view to its placeholder independently;
+        // a close may cover pages from several physical sections.
+        let copy_backed = ops.iter().any(|op| {
+            physical
+                .views
+                .get(&op.at)
+                .is_some_and(|slice| slice.section.host.is_some())
+        });
+        if copy_backed {
+            let mut ok = true;
+            for op in ops {
+                let Some(slice) = physical.views.get(&op.at) else {
+                    continue;
+                };
+                if slice.section.host.is_some() {
+                    if slice.section.unmap_page(op.at) {
+                        physical.views.remove(&op.at);
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            return ok;
+        }
+
         let Some(gone) = victory_gpu::um::lazy::unbind(base, len) else {
             return false;
         };
@@ -46,8 +75,57 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         }
         return gone;
     };
+
     first.section.settle(base);
-    match victory_gpu::um::lazy::bind(first.section.um, (first.index * PAGE) as u64, len, base) {
+    if first.section.host.is_some() {
+        // Replacing an existing page first restores its placeholder. New
+        // pages are mapped one at a time because MapViewOfFile3 requires the
+        // mapped view to match the placeholder's exact size.
+        if mode == Mode::Replace {
+            for op in ops {
+                let Some(old) = physical.views.get(&op.at) else {
+                    continue;
+                };
+                if !old.section.unmap_page(op.at) {
+                    tracing::warn!(
+                        at = format_args!("{:#x}", op.at),
+                        error = %std::io::Error::last_os_error(),
+                        "NVIDIA copy backend: could not unmap the previous physical page"
+                    );
+                    return false;
+                }
+                physical.views.remove(&op.at);
+            }
+        }
+
+        let mut mapped = Vec::with_capacity(ops.len());
+        for op in ops {
+            let slice = op.slice.as_ref().unwrap();
+            if !slice.section.map_page(op.at, slice.index) {
+                for (at, previous) in mapped.iter().rev() {
+                    previous.section.unmap_page(*at);
+                }
+                return false;
+            }
+            mapped.push((op.at, slice.clone()));
+        }
+        for (at, slice) in mapped {
+            physical.views.insert(at, slice.clone());
+            victory_gpu::title_memory_view(
+                at,
+                PAGE,
+                slice.section.handle as usize,
+                (slice.index * PAGE) as u64,
+            );
+        }
+        victory_gpu::title_memory_remapped(base, len);
+        return true;
+    }
+
+    let Some(id) = first.section.um else {
+        return false;
+    };
+    match victory_gpu::um::lazy::bind(id, (first.index * PAGE) as u64, len, base) {
         Some(true) => {}
         _ => return false,
     }
@@ -81,7 +159,6 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
     }
     true
 }
-
 pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
     let mut ops = ops.into_iter().peekable();
     let mut ok = true;
