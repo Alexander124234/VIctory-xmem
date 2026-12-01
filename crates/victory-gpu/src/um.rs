@@ -1737,6 +1737,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
                 heap,
                 gpu: gpu + bias,
                 bias,
+                keepalive: None,
             });
         }
     }
@@ -1792,6 +1793,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         heap: heap.clone(),
         gpu: gpu + bias,
         bias,
+        keepalive: None,
     })
 }
 
