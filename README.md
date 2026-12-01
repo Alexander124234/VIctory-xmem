@@ -80,7 +80,7 @@ Windows 10/11 SDK.
 ```powershell
 Copy-Item .\victory.example.toml .\victory.toml
 # Edit victory.toml and set [paths].game_dir to your game dump folder.
-.\setup.ps1 -RunTests
+.\setup.ps1 -CompileTests
 .\run.ps1 -Mode shaders
 .\run.ps1 -Mode play
 ```
