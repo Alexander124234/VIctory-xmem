@@ -75,6 +75,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Retains a D3D12 host-memory import until this shadow and its GPU buffer are gone.
+    _section_keepalive: Option<Arc<crate::inplace::SectionHeap>>,
 }
 
 /// What a copy in the card's memory ([`by_address`]) has beside the buffer
@@ -1004,6 +1006,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow._section_keepalive = placed.keepalive;
         shadow
     }
 
@@ -1076,6 +1079,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             place: None,
+            _section_keepalive: None,
         }
     }
 
@@ -1900,6 +1904,7 @@ pub(crate) fn phase(parent: &Arc<Shadow>, element: u64, offset: u64) -> Option<A
         heap: heap.clone(),
         gpu: parent.gpu,
         bias: *bias - steps * STEP,
+        keepalive: parent._section_keepalive.clone(),
     };
     let shadow = Arc::new(Shadow::placed(
         placed,
