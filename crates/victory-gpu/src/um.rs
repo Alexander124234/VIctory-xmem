@@ -1720,6 +1720,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if cpu_ask(start, len, "placed buffer") {
         return None;
     }
+    if copy_backend_enabled() {
+        return crate::inplace::place_for_section(start as usize, len as usize, window);
+    }
     if !REFUSED.load(Ordering::Acquire) && covers(start, len) {
         let chunk = (start as usize - SPACE.0) / STRIDE;
         let base = SPACE.0 + chunk * STRIDE;
