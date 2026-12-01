@@ -127,6 +127,7 @@ try {
     if (-not $env:CARGO_TARGET_DIR) {
         $env:CARGO_TARGET_DIR = Join-Path $Root "target"
     }
+    $env:RUSTFLAGS = (($env:RUSTFLAGS + " -C target-cpu=x86-64-v3").Trim())
 
     $BuildArgs = @("+$Toolchain", "build", "--locked", "--target", $Target, "-p", "victory")
     if ($Profile -eq "diag") {
