@@ -16,23 +16,37 @@ else
   exe="$EXE"
 fi
 if [ ! -f "$exe" ] || [ ! -f "$VK_DRIVER_FILES" ]; then echo "not built yet: run $root/setup.sh"; exit 1; fi
-for dev in /sys/bus/pci/devices/*; do
-  if [ "$(cat "$dev/vendor")" = 0x1002 ] && [[ $(cat "$dev/class") = 0x03* ]]; then
-    echo on | sudo -n tee "$dev/power/control" >/dev/null 2>&1
-  fi
-done
+if [ "$GPU_BACKEND" = amd ]; then
+  for dev in /sys/bus/pci/devices/*; do
+    if [ "$(cat "$dev/vendor")" = 0x1002 ] && [[ $(cat "$dev/class") = 0x03* ]]; then
+      echo on | sudo -n tee "$dev/power/control" >/dev/null 2>&1
+    fi
+  done
+fi
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
-export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+if [ "$GPU_BACKEND" = nvidia ]; then
+  export VICTORY_GPU_BACKEND=nvidia-copy
+  # The NVIDIA path has no RADV in-place aliases or card-local node-test
+  # extension. Keep the software BVH builder and ordinary copy-backed heaps.
+  export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=0 VICTORY_BVH_HARDWARE=0
+else
+  export VICTORY_GPU_BACKEND=amd
+  export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")
 export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dxil.dll")
-if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
+if [ "$GPU_BACKEND" = amd ] && [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
 fi
 export DISABLE_LSFGVK=1
 unset MLFG_UPGRADE FSR_FG_WATERMARK || true
-export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
+if [ "$GPU_BACKEND" = amd ]; then
+  export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
+else
+  unset RADV_PERFTEST
+fi
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # Re-apply user overrides from run.conf (so VICTORY_* settings in run.conf stick),
 # then apply explicit CLI VAR=value arguments on top.
@@ -46,7 +60,10 @@ if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
 avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
+kept=0
+if [ "$GPU_BACKEND" = amd ]; then
+  kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
+fi
 avail=$((avail+${kept:-0}))
 cap=$((avail-${KEEP_FREE:-8192}))
 if (( cap < 2048 )); then
