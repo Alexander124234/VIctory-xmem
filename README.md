@@ -20,9 +20,30 @@ echo 'GAME=/path/to/your/dump' > run.conf
 ./run.sh play
 ```
 
-`setup.sh` fetches and builds Mesa, vkd3d-proton, a wineserver for your Wine,
-the Windows SDK and VIctory itself. It names any tool it misses.
-Saves, caches and logs stay in `local/`.
+`setup.sh` fetches and builds the required Windows SDK, vkd3d-proton,
+Wine components and VIctory itself. The default AMD setup also builds the
+patched Mesa/RADV driver. Saves, caches and logs stay in `local/`.
+
+### Experimental NVIDIA path
+
+Set `GPU_BACKEND=nvidia` in `run.conf` before setup:
+
+```sh
+printf 'GPU_BACKEND=nvidia\nGAME=/path/to/your/dump\n' > run.conf
+./setup.sh
+./run.sh shaders
+./run.sh play
+```
+
+This selects the installed NVIDIA Vulkan ICD and skips building the custom
+AMD-only Mesa driver. XMem physical pages use shared, pagefile-backed Windows
+sections and can be mapped into multiple title virtual addresses. GPU access
+uses VIctory's ordinary copy-backed D3D12 resources; this is **not** the RADV
+zero-copy path and will have different memory traffic and performance.
+NVIDIA support is experimental and has not yet been validated in-game.
+The standard NVIDIA Vulkan driver supports pageable device-local memory, but
+that feature is not the same as the repository's custom per-page RADV alias
+extension.
 
 The first `play` prepares every pipeline from your dump before the game opens:
 several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
