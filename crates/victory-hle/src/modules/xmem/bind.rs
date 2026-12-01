@@ -82,22 +82,25 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
                 .is_some_and(|slice| slice.section.host.is_some())
         });
         if copy_backed {
-            let mut ok = true;
+            let mut removed: Vec<(usize, Slice)> = Vec::with_capacity(ops.len());
             for op in ops {
-                let Some(slice) = physical.views.get(&op.at) else {
+                let Some(slice) = physical.views.get(&op.at).cloned() else {
                     continue;
                 };
-                if slice.section.host.is_some() {
-                    if slice.section.unmap_page(op.at) {
-                        physical.views.remove(&op.at);
-                    } else {
-                        ok = false;
-                    }
-                } else {
-                    ok = false;
+                if slice.section.host.is_none() || !slice.section.unmap_page(op.at) {
+                    tracing::warn!(
+                        at = format_args!("{:#x}", op.at),
+                        error = %std::io::Error::last_os_error(),
+                        "NVIDIA copy backend: could not close a physical page; restoring earlier pages in this close"
+                    );
+                    restore_pages(physical, &removed);
+                    record_views(physical, ops, base, len);
+                    return false;
                 }
+                physical.views.remove(&op.at);
+                removed.push((op.at, slice));
             }
-            return ok;
+            return true;
         }
 
         let Some(gone) = victory_gpu::um::lazy::unbind(base, len) else {
