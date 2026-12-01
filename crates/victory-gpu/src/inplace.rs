@@ -88,10 +88,10 @@ fn section_heaps() -> &'static std::sync::Mutex<BTreeMap<usize, SectionHeap>> {
     HEAPS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
-/// Imports a SEC_COMMIT pagefile section into D3D12 system memory. This is
-/// available on NVIDIA and does not depend on RADV's private alias extension.
-/// Returns false when Wine/the D3D12 driver cannot open the mapping; callers
-/// can then keep using the slower copy-backed path.
+/// Imports a SEC_COMMIT pagefile section into D3D12 system memory. On
+/// NVIDIA this uses vkd3d-proton's VK_EXT_external_memory_host path, not
+/// RADV's private alias extension. Returns false when Wine/the Vulkan driver
+/// cannot import the mapping; callers can then use the copy-backed fallback.
 pub fn title_memory_section_file_mapping(
     section: usize,
     mapping: *mut c_void,
