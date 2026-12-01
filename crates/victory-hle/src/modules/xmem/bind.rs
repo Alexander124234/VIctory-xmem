@@ -98,7 +98,7 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
             }
         }
 
-        let mut mapped = Vec::with_capacity(ops.len());
+        let mut mapped: Vec<(usize, Slice)> = Vec::with_capacity(ops.len());
         for op in ops {
             let slice = op.slice.as_ref().unwrap();
             if !slice.section.map_page(op.at, slice.index) {
