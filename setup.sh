@@ -235,7 +235,7 @@ step_nvidia() {
   fi
   echo "using system NVIDIA Vulkan ICD: $VK_DRIVER_FILES"
   if command -v vulkaninfo >/dev/null 2>&1; then
-    VK_DRIVER_FILES="$VK_DRIVER_FILES" vulkaninfo --summary | head -n 35
+    VK_DRIVER_FILES="$VK_DRIVER_FILES" vulkaninfo --summary
   fi
 }
 
