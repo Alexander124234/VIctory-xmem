@@ -182,7 +182,7 @@ pub(crate) fn place_for_section(
         let mut cursor = aligned_start;
         let mut found_section = None;
         let mut first_offset = 0u64;
-        let mut expected_offset = 0u64;
+        let mut expected_offset = None;
         let before = v
             .runs
             .range(..aligned_start)
@@ -204,14 +204,14 @@ pub(crate) fn place_for_section(
                 None => {
                     found_section = Some(current_section);
                     first_offset = current_offset;
-                    expected_offset = current_offset;
                 }
-                Some(previous) if previous != current_section || current_offset != expected_offset => {
+                Some(previous)
+                    if previous != current_section || Some(current_offset) != expected_offset =>
                     return None;
                 }
                 _ => {}
             }
-            expected_offset = current_offset.checked_add((hi - lo) as u64)?;
+            expected_offset = Some(current_offset.checked_add((hi - lo) as u64)?);
             cursor = hi;
             if cursor == aligned_end {
                 break;
@@ -223,7 +223,7 @@ pub(crate) fn place_for_section(
         (found_section?, first_offset)
     };
 
-    let mut heaps = section_heaps().lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = section_heaps().lock().unwrap_or_else(|e| e.into_inner());
     let imported = heaps.get(&section)?;
     let piece = imported
         .pieces
