@@ -28,6 +28,39 @@ fn compatible(first: &Op, next: &Op, n: usize) -> bool {
         }
 }
 
+fn restore_pages(physical: &mut Physical, pages: &[(usize, Slice)]) -> bool {
+    let mut ok = true;
+    for (at, slice) in pages {
+        if slice.section.map_page(*at, slice.index) {
+            physical.views.insert(*at, slice.clone());
+        } else {
+            tracing::error!(
+                at = format_args!("{at:#x}"),
+                page = slice.index,
+                error = %std::io::Error::last_os_error(),
+                "NVIDIA copy backend: failed to restore a previous XMem page after a remap failure"
+            );
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn record_views(physical: &Physical, ops: &[Op], base: usize, len: usize) {
+    victory_gpu::title_memory_remapped(base, len);
+    for op in ops {
+        let Some(slice) = physical.views.get(&op.at) else {
+            continue;
+        };
+        victory_gpu::title_memory_view(
+            op.at,
+            PAGE,
+            slice.section.handle as usize,
+            (slice.index * PAGE) as u64,
+        );
+    }
+}
+
 fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
     if mode == Mode::Empty {
         return true;
@@ -78,12 +111,12 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
 
     first.section.settle(base);
     if first.section.host.is_some() {
-        // Replacing an existing page first restores its placeholder. New
-        // pages are mapped one at a time because MapViewOfFile3 requires the
-        // mapped view to match the placeholder's exact size.
+        // Keep the old slices until every new MapViewOfFile3 succeeds.
+        // A failed replacement must not leave the title with unmapped pages.
+        let mut replaced: Vec<(usize, Slice)> = Vec::with_capacity(ops.len());
         if mode == Mode::Replace {
             for op in ops {
-                let Some(old) = physical.views.get(&op.at) else {
+                let Some(old) = physical.views.get(&op.at).cloned() else {
                     continue;
                 };
                 if !old.section.unmap_page(op.at) {
@@ -92,9 +125,12 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
                         error = %std::io::Error::last_os_error(),
                         "NVIDIA copy backend: could not unmap the previous physical page"
                     );
+                    restore_pages(physical, &replaced);
+                    record_views(physical, ops, base, len);
                     return false;
                 }
                 physical.views.remove(&op.at);
+                replaced.push((op.at, old));
             }
         }
 
@@ -102,8 +138,26 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         for op in ops {
             let slice = op.slice.as_ref().unwrap();
             if !slice.section.map_page(op.at, slice.index) {
-                for (at, previous) in mapped.iter().rev() {
-                    previous.section.unmap_page(*at);
+                let mut rollback_ok = true;
+                for (at, new_slice) in mapped.iter().rev() {
+                    if !new_slice.section.unmap_page(*at) {
+                        tracing::error!(
+                            at = format_args!("{at:#x}"),
+                            error = %std::io::Error::last_os_error(),
+                            "NVIDIA copy backend: failed to unmap a newly mapped page during rollback"
+                        );
+                        physical.views.insert(*at, new_slice.clone());
+                        rollback_ok = false;
+                    }
+                }
+                rollback_ok &= restore_pages(physical, &replaced);
+                record_views(physical, ops, base, len);
+                if !rollback_ok {
+                    tracing::error!(
+                        at = format_args!("{base:#x}"),
+                        pages = ops.len(),
+                        "NVIDIA copy backend: XMem remap rollback was incomplete"
+                    );
                 }
                 return false;
             }
@@ -112,18 +166,7 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         for (at, slice) in mapped {
             physical.views.insert(at, slice);
         }
-        victory_gpu::title_memory_remapped(base, len);
-        for op in ops {
-            let Some(slice) = physical.views.get(&op.at) else {
-                continue;
-            };
-            victory_gpu::title_memory_view(
-                op.at,
-                PAGE,
-                slice.section.handle as usize,
-                (slice.index * PAGE) as u64,
-            );
-        }
+        record_views(physical, ops, base, len);
         return true;
     }
 
