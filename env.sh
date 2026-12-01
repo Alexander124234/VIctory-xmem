@@ -5,7 +5,40 @@ export WINEPREFIX=$state/prefix
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEFSYNC=${WINEFSYNC:-1}
 export GLIBC_TUNABLES=${GLIBC_TUNABLES:-glibc.pthread.rseq=0}
-export VK_DRIVER_FILES=$root/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json
+# Keep AMD/RADV as the default for existing setups. Select NVIDIA explicitly
+# with GPU_BACKEND=nvidia in run.conf.
+GPU_BACKEND=${GPU_BACKEND:-amd}
+export GPU_BACKEND
+case "$GPU_BACKEND" in
+  amd)
+    export VICTORY_GPU_BACKEND=amd
+    if [ -z "${VK_DRIVER_FILES:-}" ]; then
+      export VK_DRIVER_FILES=$root/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json
+    fi
+    ;;
+  nvidia)
+    export VICTORY_GPU_BACKEND=nvidia-copy
+    if [ -z "${VK_DRIVER_FILES:-}" ]; then
+      for icd in \
+        /usr/share/vulkan/icd.d/nvidia_icd.json \
+        /usr/share/vulkan/icd.d/nvidia_icd.x86_64.json \
+        /etc/vulkan/icd.d/nvidia_icd.json; do
+        if [ -f "$icd" ]; then
+          export VK_DRIVER_FILES=$icd
+          break
+        fi
+      done
+    fi
+    if [ -z "${VK_DRIVER_FILES:-}" ] || [ ! -f "$VK_DRIVER_FILES" ]; then
+      echo "NVIDIA Vulkan ICD not found. Install the proprietary NVIDIA Vulkan driver or set VK_DRIVER_FILES in run.conf."
+      return 1 2>/dev/null || exit 1
+    fi
+    ;;
+  *)
+    echo "GPU_BACKEND must be amd or nvidia (got: $GPU_BACKEND)"
+    return 1 2>/dev/null || exit 1
+    ;;
+esac
 export MESA_SHADER_CACHE_DIR=$state/mesa-cache
 export VKD3D_SHADER_CACHE_PATH=$state/vkd3d-cache
 
