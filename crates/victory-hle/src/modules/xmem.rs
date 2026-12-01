@@ -637,10 +637,12 @@ impl HostBacking {
         unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
-                at as *const c_void,
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut c_void,
+                },
                 MEM_PRESERVE_PLACEHOLDER,
-            )
-        } != 0
+            ) != 0
+        }
     }
 }
 
