@@ -228,11 +228,28 @@ step_fsr4() {
 
 mkdir -p "$deps"
 export PATH=$deps/venv/bin:$PATH
-if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
+step_nvidia() {
+  if [ ! -f "$VK_DRIVER_FILES" ]; then
+    echo "NVIDIA Vulkan ICD not found: $VK_DRIVER_FILES"
+    exit 1
+  fi
+  echo "using system NVIDIA Vulkan ICD: $VK_DRIVER_FILES"
+  if command -v vulkaninfo >/dev/null 2>&1; then
+    VK_DRIVER_FILES="$VK_DRIVER_FILES" vulkaninfo --summary | head -n 35
+  fi
+}
+
+if (( $# == 0 )); then
+  if [ "$GPU_BACKEND" = nvidia ]; then
+    set -- sdk dlls nvidia vkd3d wine prefix victory
+  else
+    set -- sdk dlls mesa vkd3d wine prefix victory
+  fi
+fi
 step_tools "$@"
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4]..."; exit 1;;
+    sdk|dlls|mesa|nvidia|vkd3d|wine|prefix|victory|fsr4) "step_$step";;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|nvidia|vkd3d|wine|prefix|victory|fsr4]..."; exit 1;;
   esac
 done
