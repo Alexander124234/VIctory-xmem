@@ -516,8 +516,8 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
 }
 
 /// The NVIDIA mode deliberately skips RADV's private aliasing backend.
-/// It keeps title memory in host pagefile-backed mappings and lets the
-/// renderer use its ordinary copy-backed resources.
+/// XMem sections are exposed through D3D12 file-mapping heaps when possible;
+/// ranges that cannot be imported still use the copy-backed fallback.
 pub fn copy_backend_enabled() -> bool {
     std::env::var("VICTORY_GPU_BACKEND").is_ok_and(|backend| backend == "nvidia-copy")
 }
@@ -525,7 +525,7 @@ pub fn copy_backend_enabled() -> bool {
 fn load() -> Option<Um> {
     if copy_backend_enabled() {
         tracing::info!(
-            "NVIDIA copy backend selected: using host-backed title pages and normal GPU copies; RADV aliasing is disabled"
+            "NVIDIA backend selected: using pagefile-backed XMem sections and D3D12 system-memory heaps where import succeeds; RADV aliasing is disabled"
         );
         return None;
     }
@@ -1105,7 +1105,7 @@ pub fn require() {
     if get().is_none() {
         if copy_backend_enabled() {
             tracing::info!(
-                "NVIDIA copy backend active: title pages use pagefile-backed host memory; GPU access is copy-backed, not zero-copy"
+                "NVIDIA backend active: pagefile-backed XMem sections can be exposed as shared D3D12 system-memory resources; this is not local VRAM"
             );
             return;
         }
