@@ -72,9 +72,10 @@ The Windows scripts build and run the Windows executable directly against
 the Windows D3D12 runtime. They do not use WSL, Wine, Proton, VKD3D-Proton,
 or a Linux Vulkan ICD.
 
-Requirements: 64-bit Windows 10/11, an NVIDIA driver with D3D12 support,
-Rust (rustup), and Visual Studio 2022 Build Tools with the **Desktop
-development with C++** workload and a Windows 10/11 SDK.
+Requirements: 64-bit Windows 10 version 1809 or newer (or Windows 11), an
+NVIDIA driver with D3D12 support, Rust (rustup), and Visual Studio 2022
+Build Tools with the **Desktop development with C++** workload and a
+Windows 10/11 SDK.
 
 ```powershell
 Copy-Item .\victory.example.toml .\victory.toml
