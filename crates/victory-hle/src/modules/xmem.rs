@@ -13,12 +13,14 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use windows_sys::Win32::Foundation::{ERROR_COMMITMENT_LIMIT, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE};
 use windows_sys::Win32::System::Memory::{
-    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER,
-    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
-    PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, MapViewOfFile, MapViewOfFile3, UnmapViewOfFile, UnmapViewOfFile2,
+    FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, ResetWriteWatch,
+    VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -510,14 +512,155 @@ pub(crate) extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+const MAX_SECTION_BYTES: usize = (4096 << 20) - PAGE;
+const MAX_SECTION_PAGES: usize = MAX_SECTION_BYTES / PAGE;
+const SEC_COMMIT: u32 = 0x0800_0000;
 
 const UNIFIED_HANDLE: usize = 0x7556_0000_0000;
 
 const UNIFIED_BLOCK: usize = usize::MAX;
+static NEXT_COPY_SECTION: AtomicUsize = AtomicUsize::new(1);
+
+/// A pagefile-backed section used when the Vulkan driver cannot expose the
+/// title's pages through RADV. The main view is the CPU's canonical storage;
+/// additional views replace the title's reserved placeholders and alias the
+/// same offsets. vkd3d-proton may import the same section as a D3D12 system-
+/// memory heap so GPU reads and writes reach these pages directly.
+struct HostBacking {
+    mapping: HANDLE,
+    window: usize,
+}
+
+impl HostBacking {
+    fn new(bytes: usize) -> Option<Self> {
+        let size = bytes as u64;
+        // INVALID_HANDLE_VALUE creates a pagefile-backed section.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                (-1isize) as HANDLE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                (size >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            tracing::warn!(bytes, error = %std::io::Error::last_os_error(), "NVIDIA copy backend: pagefile section creation failed");
+            return None;
+        }
+        let window = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, bytes) }.Value;
+        if window.is_null() {
+            unsafe { CloseHandle(mapping) };
+            tracing::warn!(bytes, error = %std::io::Error::last_os_error(), "NVIDIA copy backend: pagefile section mapping failed");
+            return None;
+        }
+        Some(Self {
+            mapping,
+            window: window as usize,
+        })
+    }
+
+    /// Each Xbox physical page replaces one 64 KiB placeholder. Splitting
+    /// here also handles a larger reservation returned by XMemVirtualAlloc.
+    fn map_page(&self, at: usize, index: usize) -> bool {
+        let Some(offset) = index.checked_mul(PAGE) else {
+            return false;
+        };
+        // UnmapViewOfFile2 with MEM_PRESERVE_PLACEHOLDER returns a
+        // placeholder that is already exactly 64 KiB. Split only when the
+        // title originally reserved a larger range.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried != size_of::<MEMORY_BASIC_INFORMATION>() || info.RegionSize < PAGE {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                queried,
+                region_size = info.RegionSize,
+                error = %std::io::Error::last_os_error(),
+                "NVIDIA copy backend: could not inspect the title placeholder"
+            );
+            return false;
+        }
+        if info.RegionSize > PAGE {
+            let split = unsafe {
+                VirtualFree(
+                    at as *mut c_void,
+                    PAGE,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            } != 0;
+            if !split {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    error = %std::io::Error::last_os_error(),
+                    "NVIDIA copy backend: could not split a title placeholder into a 64 KiB page"
+                );
+                return false;
+            }
+        }
+        let view = unsafe {
+            MapViewOfFile3(
+                self.mapping,
+                GetCurrentProcess(),
+                at as *const c_void,
+                offset as u64,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if view.Value as usize != at {
+            if !view.Value.is_null() {
+                unsafe { UnmapViewOfFile(view) };
+            }
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                error = %std::io::Error::last_os_error(),
+                "NVIDIA copy backend: mapping a physical page into the title failed"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn unmap_page(&self, at: usize) -> bool {
+        unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut c_void,
+                },
+                MEM_PRESERVE_PLACEHOLDER,
+            ) != 0
+        }
+    }
+}
+
+impl Drop for HostBacking {
+    fn drop(&mut self) {
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.window as *mut c_void,
+            });
+            CloseHandle(self.mapping);
+        }
+    }
+}
 
 struct Section {
     handle: HANDLE,
-    um: u32,
+    um: Option<u32>,
+    host: Option<HostBacking>,
     pages: usize,
     home: Mutex<Home>,
 }
@@ -548,10 +691,25 @@ impl Section {
         if std::mem::replace(&mut home.settled, true) || !combined_at(at) {
             return;
         }
-        if let Some(window) = victory_gpu::um::pool_to_card(self.um) {
+        let Some(id) = self.um else {
+            return;
+        };
+        if let Some(window) = victory_gpu::um::pool_to_card(id) {
             home.window = window;
-            victory_gpu::um::lazy::warm_pool(self.um);
+            victory_gpu::um::lazy::warm_pool(id);
         }
+    }
+
+    fn map_page(&self, at: usize, index: usize) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.map_page(at, index))
+    }
+
+    fn unmap_page(&self, at: usize) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.unmap_page(at))
     }
 }
 
@@ -563,7 +721,9 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         victory_gpu::title_memory_section_gone(self.handle as usize);
-        victory_gpu::um::pool_gone(self.um);
+        if let Some(id) = self.um {
+            victory_gpu::um::pool_gone(id);
+        }
     }
 }
 
@@ -591,7 +751,20 @@ struct Pages {
 impl Slice {
     /// The addresses the title sees this page at.
     fn shown(&self) -> Vec<usize> {
-        victory_gpu::page_shown_at(self.section.handle as usize, (self.index * PAGE) as u64)
+        if self.section.um.is_some() {
+            return victory_gpu::page_shown_at(
+                self.section.handle as usize,
+                (self.index * PAGE) as u64,
+            );
+        }
+        physical()
+            .views
+            .iter()
+            .filter_map(|(&at, slice)| {
+                (Arc::ptr_eq(&slice.section, &self.section) && slice.index == self.index)
+                    .then_some(at)
+            })
+            .collect()
     }
 }
 
@@ -638,43 +811,102 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let Some((id, window)) = victory_gpu::um::pool(size as u64, false, true) else {
-        victory_gpu::um::refuse();
-        tracing::warn!(
+    let sections: Vec<Arc<Section>> =
+        if let Some((id, window)) = victory_gpu::um::pool(size as u64, false, true) {
+            let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
+            victory_gpu::title_memory_section(handle as usize);
+            victory_gpu::um::lazy::warm_pool(id);
+            vec![Arc::new(Section {
+                handle,
+                um: Some(id),
+                host: None,
+                pages: n,
+                home: Mutex::new(Home {
+                    window,
+                    settled: false,
+                }),
+            })]
+        } else if victory_gpu::um::copy_backend_enabled() {
+            let mut sections = Vec::with_capacity(n.div_ceil(MAX_SECTION_PAGES));
+            let mut remaining = n;
+            while remaining != 0 {
+                let section_pages = remaining.min(MAX_SECTION_PAGES);
+                let section_bytes = section_pages * PAGE;
+                let Some(host) = HostBacking::new(section_bytes) else {
+                    drop(sections);
+                    // SAFETY: checked non-null.
+                    unsafe { count.write(0) };
+                    return 0;
+                };
+                let id = NEXT_COPY_SECTION.fetch_add(1, Ordering::Relaxed) as u32;
+                let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
+                // The D3D12 import is optional: a Wine/driver combination
+                // that lacks it can still use the slower copy-backed path.
+                if !victory_gpu::title_memory_section_file_mapping(
+                    handle as usize,
+                    host.mapping,
+                    section_bytes,
+                ) {
+                    tracing::warn!(
+                        mb = section_bytes >> 20,
+                        "NVIDIA D3D12 section import unavailable; this allocation will use copy-backed resources"
+                    );
+                }
+                let window = host.window;
+                sections.push(Arc::new(Section {
+                    handle,
+                    um: None,
+                    host: Some(host),
+                    pages: section_pages,
+                    home: Mutex::new(Home {
+                        window,
+                        settled: false,
+                    }),
+                }));
+                remaining -= section_pages;
+            }
+            sections
+        } else {
+            victory_gpu::um::refuse();
+            tracing::warn!(
+                mb = size >> 20,
+                flags = format_args!("{flags:#x}"),
+                "XMemAllocatePhysicalPages: the card driver could not back the pages"
+            );
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+    if sections.first().is_some_and(|section| section.um.is_some()) {
+        tracing::info!(
             mb = size >> 20,
             flags = format_args!("{flags:#x}"),
-            "XMemAllocatePhysicalPages: the card driver could not back the pages"
+            "XMemAllocatePhysicalPages"
         );
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
-    };
-    tracing::info!(
-        mb = size >> 20,
-        flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages"
-    );
-    let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
-    victory_gpu::title_memory_section(handle as usize);
-    victory_gpu::um::lazy::warm_pool(id);
-    let section = Arc::new(Section {
-        handle,
-        um: id,
-        pages: n,
-        home: Mutex::new(Home {
-            window,
-            settled: false,
-        }),
-    });
+    } else {
+        tracing::info!(
+            mb = size >> 20,
+            sections = sections.len(),
+            flags = format_args!("{flags:#x}"),
+            "XMemAllocatePhysicalPages: NVIDIA committed pagefile-backed sections"
+        );
+    }
+
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    let mut page_offset = 0;
+    for section in sections {
+        for index in 0..section.pages {
+            let slice = Slice {
+                section: section.clone(),
+                index,
+            };
+            table
+                .pages
+                .insert(first + (page_offset + index) * FRAMES, slice);
+        }
+        page_offset += section.pages;
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -810,7 +1042,7 @@ pub(crate) struct PageWindow {
 
 impl PageWindow {
     pub(crate) fn on_card(&self) -> bool {
-        victory_gpu::um::window_on_card(self.at, self.len)
+        self.section.um.is_some() && victory_gpu::um::window_on_card(self.at, self.len)
     }
 
     pub(crate) fn bytes(&mut self) -> &mut [u8] {

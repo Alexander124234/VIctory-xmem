@@ -1,8 +1,9 @@
 # VIctory xmem
 
-[VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
-A patched RADV maps the title's memory straight into the GPU, the way the
-console shares it, so nothing is copied back and forth every frame.
+[VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card,
+plus an experimental NVIDIA system-memory backend for Linux/Wine and native
+Windows. AMD uses a patched RADV driver; NVIDIA imports pagefile-backed XMem
+sections through D3D12 when the driver supports it.
 
 No game files in here. Bring your own dump.
 
@@ -20,9 +21,76 @@ echo 'GAME=/path/to/your/dump' > run.conf
 ./run.sh play
 ```
 
-`setup.sh` fetches and builds Mesa, vkd3d-proton, a wineserver for your Wine,
-the Windows SDK and VIctory itself. It names any tool it misses.
+`setup.sh` fetches and builds vkd3d-proton, a wineserver for your Wine,
+the Windows SDK and VIctory itself. The default AMD setup also builds the
+patched Mesa/RADV driver; the NVIDIA setup uses the installed NVIDIA Vulkan
+ICD and skips that AMD-only build. It names any tool it misses.
 Saves, caches and logs stay in `local/`.
+
+### Experimental NVIDIA path
+
+Set `GPU_BACKEND=nvidia` in `run.conf` before setup:
+
+```sh
+printf 'GPU_BACKEND=nvidia\nGAME=/path/to/your/dump\n' > run.conf
+./setup.sh
+./run.sh shaders
+./run.sh play
+```
+
+The NVIDIA path selects the installed proprietary NVIDIA Vulkan ICD and
+does not build the patched AMD-only Mesa/RADV driver. XMem pages are backed
+by explicitly committed pagefile sections and mapped into the title's
+virtual address space with Windows placeholder mappings. VIctory first tries
+`ID3D12Device3::OpenExistingHeapFromFileMapping`; when that entry point is
+unavailable (as in the pinned Linux vkd3d-proton build), it tries
+`ID3D12Device13::OpenExistingHeapFromAddress1` through
+`VK_EXT_external_memory_host`. Successful imports expose placed UAV buffers
+to the GPU, so GPU writes reach the same shared pages without a separate
+readback. The address-import view is kept mapped until every GPU resource
+using that section is released.
+
+This is **not VRAM**: accesses use system memory, and scattered GPU accesses
+can be dramatically slower than local video memory. Sections are split below
+4 GiB (the measured D3D12 file-mapping heap limit is 4095 MiB), and each is
+represented by 1 GiB placed buffers. Ranges the importer cannot represent
+fall back to the existing two-sided buffers. Those buffers are not a correct
+substitute for writable XMem: shader writes are not copied back into the
+pagefile sections. Treat import failures and non-contiguous page ranges as
+unsupported until a GPU page-table or copy-back path is implemented.
+
+NVIDIA support is experimental. Published synthetic tests confirmed alias
+correctness on native Windows with RTX 5080 and RTX 4070 Ti, but did not test
+Wine/Proton, game workloads, resource teardown during GPU work, or this fork.
+The Linux/Wine import also depends on the NVIDIA Vulkan ICD exposing
+`VK_EXT_external_memory_host` and vkd3d-proton successfully importing the
+mapped section.
+
+### Native Windows (NVIDIA)
+
+The Windows scripts build and run the Windows executable directly against
+the Windows D3D12 runtime. They do not use WSL, Wine, Proton, VKD3D-Proton,
+or a Linux Vulkan ICD.
+
+Requirements: 64-bit Windows 10 version 1809 or newer (or Windows 11), an
+NVIDIA driver with D3D12 support, Rust (rustup), and Visual Studio 2022
+Build Tools with the **Desktop development with C++** workload and a
+Windows 10/11 SDK.
+
+```powershell
+Copy-Item .\victory.example.toml .\victory.toml
+# Edit victory.toml and set [paths].game_dir to your game dump folder.
+.\setup.ps1 -CompileTests
+.\run.ps1 -Mode shaders
+.\run.ps1 -Mode play
+```
+
+Use `.\run.ps1 -Mode play -GameDir 'D:\Games\YourTitle'` to provide the
+game folder directly, or add `-Console series-s` for the Series S profile.
+Use `-NoWarm` to skip preparing all pipelines before the game opens.
+The setup script builds `target\x86_64-pc-windows-msvc\release\victory.exe`
+and downloads the DXC runtime. The launcher sets
+`VICTORY_GPU_BACKEND=nvidia-copy` and the NVIDIA-compatible BVH settings.
 
 The first `play` prepares every pipeline from your dump before the game opens:
 several minutes and about 6 GiB of cache. If you interrupt it, run `play` again

@@ -12,13 +12,21 @@ param(
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
-$settings = @{ VICTORY_D3D12_DRED = 'light' }
+$settings = @{
+    VICTORY_D3D12_DRED = 'light'
+    VICTORY_GPU_BACKEND = 'nvidia-copy'
+    VICTORY_BVH_IN_PLACE = '0'
+    VICTORY_BVH_HARDWARE = '0'
+}
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
-if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first."; exit 1 }
+if (-not (Test-Path $victory)) {
+    $victory = Join-Path $PSScriptRoot "..\target\x86_64-pc-windows-msvc\$Build\victory.exe"
+}
+if (-not (Test-Path $victory)) { Write-Host "No Windows $Build build found. Run .\setup.ps1 first."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'

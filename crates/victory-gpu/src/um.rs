@@ -515,7 +515,20 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     ))
 }
 
+/// The NVIDIA mode deliberately skips RADV's private aliasing backend.
+/// XMem sections are exposed through D3D12 file-mapping heaps when possible;
+/// ranges that cannot be imported still use the copy-backed fallback.
+pub fn copy_backend_enabled() -> bool {
+    std::env::var("VICTORY_GPU_BACKEND").is_ok_and(|backend| backend == "nvidia-copy")
+}
+
 fn load() -> Option<Um> {
+    if copy_backend_enabled() {
+        tracing::info!(
+            "NVIDIA backend selected: using pagefile-backed XMem sections and D3D12 system-memory heaps where import succeeds; RADV aliasing is disabled"
+        );
+        return None;
+    }
     crate::port_heap::said();
     let library = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr().cast()) };
     if library.is_null() {
@@ -1090,8 +1103,14 @@ fn card_reaches(state: &State) {
 /// Title memory is the card's memory or the title does not run.
 pub fn require() {
     if get().is_none() {
+        if copy_backend_enabled() {
+            tracing::info!(
+                "NVIDIA backend active: pagefile-backed XMem sections can be exposed as shared D3D12 system-memory resources; this is not local VRAM"
+            );
+            return;
+        }
         tracing::error!(
-            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds"
+            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds, or VICTORY_GPU_BACKEND=nvidia-copy"
         );
         std::process::exit(1);
     }
@@ -1701,6 +1720,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if cpu_ask(start, len, "placed buffer") {
         return None;
     }
+    if copy_backend_enabled() {
+        return crate::inplace::place_for_section(start as usize, len as usize, window);
+    }
     if !REFUSED.load(Ordering::Acquire) && covers(start, len) {
         let chunk = (start as usize - SPACE.0) / STRIDE;
         let base = SPACE.0 + chunk * STRIDE;
@@ -1715,6 +1737,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
                 heap,
                 gpu: gpu + bias,
                 bias,
+                keepalive: None,
             });
         }
     }
@@ -1770,6 +1793,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         heap: heap.clone(),
         gpu: gpu + bias,
         bias,
+        keepalive: None,
     })
 }
 

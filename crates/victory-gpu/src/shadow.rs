@@ -75,6 +75,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Retains a D3D12 host-memory import until this shadow and its GPU buffer are gone.
+    _section_keepalive: Option<Arc<crate::inplace::SectionHeap>>,
 }
 
 /// What a copy in the card's memory ([`by_address`]) has beside the buffer
@@ -1004,6 +1006,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow._section_keepalive = placed.keepalive;
         shadow
     }
 
@@ -1076,6 +1079,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             place: None,
+            _section_keepalive: None,
         }
     }
 
@@ -1859,7 +1863,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let shadow = Arc::new(Shadow::hole(start, len, true)?);
+    let shadow = if crate::um::copy_backend_enabled() {
+        // Ranges not covered by an imported NVIDIA section heap cannot be
+        // placed directly. Keep a two-sided D3D12 fallback instead of
+        // treating every non-buffer address as an unmapped hole.
+        two_sided(start, len, true)?
+    } else {
+        Arc::new(Shadow::hole(start, len, true)?)
+    };
     note(&shadow);
     map.insert((start, len), shadow.clone());
     Some(shadow)
@@ -1893,6 +1904,7 @@ pub(crate) fn phase(parent: &Arc<Shadow>, element: u64, offset: u64) -> Option<A
         heap: heap.clone(),
         gpu: parent.gpu,
         bias: *bias - steps * STEP,
+        keepalive: parent._section_keepalive.clone(),
     };
     let shadow = Arc::new(Shadow::placed(
         placed,
